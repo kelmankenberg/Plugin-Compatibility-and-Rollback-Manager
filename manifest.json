@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "kel.plugin-compatibility",
+  "name": "Plugin Compatibility and Rollback Manager",
+  "version": "0.1.0",
+  "author": "kelmankenberg",
+  "license": "MIT",
+  "description": "Review third-party plugin metadata, check upstream revisions, and keep explicit local rollback snapshots.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Plugin Compatibility",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
