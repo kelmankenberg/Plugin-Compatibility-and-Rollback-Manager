@@ -1,9 +1,13 @@
 import QtQuick
 import QtQuick.Controls as QQC
+import QtQuick.Layouts
 import Quickshell.Io as Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import qs.Ui as Ui
+import "HelpNavigation.js" as HelpNavigation
+import "IssueLinks.js" as IssueLinks
 
 BarWidget {
   id: root
@@ -13,6 +17,8 @@ BarWidget {
 
   property bool panelOpen: false
   property bool restoringConfirmation: false
+  property bool helpOpen: false
+  property bool settingsOpen: false
   property int selectedIndex: 0
   property int selectedSnapshotIndex: 0
   property var plugins: []
@@ -20,6 +26,8 @@ BarWidget {
   property string errorCode: ""
   property string lastAction: ""
   property string omarchyVersion: "unknown"
+  readonly property string ownVersion: IssueLinks.manifestVersion(manifestFile.text())
+  readonly property string pluginIcon: "󰐱"
   readonly property bool opened: panelOpen
   readonly property bool popoutSwitchClosing: panel.popoutSwitchClosing
   readonly property bool busy: listProcess.running || actionProcess.running || copyProcess.running
@@ -42,8 +50,39 @@ BarWidget {
 
   function open() {
     restoringConfirmation = false
+    helpOpen = false
+    settingsOpen = false
     panelOpen = true
     refresh()
+  }
+  function showHelp() {
+    if (restoringConfirmation) return
+    helpOpen = true
+    helpScroll.contentY = 0
+    keyCatcher.forceActiveFocus()
+  }
+  function closeHelp() {
+    helpOpen = false
+    keyCatcher.forceActiveFocus()
+  }
+  function showSettings() {
+    if (restoringConfirmation) return
+    statusMessage = ""
+    settingsOpen = true
+    keyCatcher.forceActiveFocus()
+  }
+  function closeSettings() {
+    settingsOpen = false
+    keyCatcher.forceActiveFocus()
+  }
+  function submitIssue(kind) {
+    var template = kind === "bug" ? bugTemplate.text() : featureTemplate.text()
+    var url = IssueLinks.issueUrl(kind, ownVersion, template)
+    if (!url || !Qt.openUrlExternally(url)) {
+      statusMessage = strings.t("issueOpenFailed")
+      return
+    }
+    statusMessage = ""
   }
   function errorMessage(code) {
     var labels = {
@@ -65,6 +104,8 @@ BarWidget {
   }
   function close() {
     restoringConfirmation = false
+    helpOpen = false
+    settingsOpen = false
     panelOpen = false
   }
   function toggle() {
@@ -73,6 +114,8 @@ BarWidget {
   }
   function closeForPopoutSwitch() {
     restoringConfirmation = false
+    helpOpen = false
+    settingsOpen = false
     panelOpen = false
   }
   function moveSelection(delta) {
@@ -179,6 +222,26 @@ BarWidget {
 
   Component.onCompleted: versionProcess.running = true
 
+  Io.FileView {
+    id: manifestFile
+    path: decodeURIComponent(Qt.resolvedUrl("manifest.json").toString().replace(/^file:\/\//, ""))
+    blockLoading: true
+    watchChanges: true
+    printErrors: false
+  }
+  Io.FileView {
+    id: bugTemplate
+    path: decodeURIComponent(Qt.resolvedUrl(".github/ISSUE_TEMPLATE/bug_report.md").toString().replace(/^file:\/\//, ""))
+    blockLoading: true
+    printErrors: false
+  }
+  Io.FileView {
+    id: featureTemplate
+    path: decodeURIComponent(Qt.resolvedUrl(".github/ISSUE_TEMPLATE/feature_request.md").toString().replace(/^file:\/\//, ""))
+    blockLoading: true
+    printErrors: false
+  }
+
   Io.Process {
     id: versionProcess
     command: ["omarchy", "version"]
@@ -221,7 +284,7 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰐱"
+    text: root.pluginIcon
     tooltipText: strings.t("open")
     active: root.errorCode !== ""
     onPressed: function(mouseButton) {
@@ -237,30 +300,58 @@ BarWidget {
     open: root.panelOpen
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(540))
-    contentHeight: panel.fittedContentHeight(content.implicitHeight, Style.space(860))
+    contentHeight: panel.fittedContentHeight(root.helpOpen ? helpContent.implicitHeight
+      : root.settingsOpen ? settingsContent.implicitHeight : content.implicitHeight,
+      Style.space(860))
 
     PanelKeyCatcher {
       id: keyCatcher
+      objectName: "panelKeys"
       anchors.fill: parent
       onMoveRequested: function(dx, dy) {
-        if (dy) root.moveSelection(dy)
+        if (root.settingsOpen) return
+        if (root.helpOpen) {
+          if (dy) helpScroll.contentY = Math.max(0, Math.min(
+            helpScroll.contentHeight - helpScroll.height, helpScroll.contentY + dy * Style.space(64)))
+        }
+        else if (root.restoringConfirmation) return
+        else if (dy) root.moveSelection(dy)
         else root.moveSnapshot(dx)
       }
-      onActivateRequested: root.checkSelected()
+      onActivateRequested: {
+        if (!root.helpOpen && !root.settingsOpen && !root.restoringConfirmation) root.checkSelected()
+      }
       onTextKey: function(value) {
-        if (value.toLowerCase() === "c") root.checkSelected()
-        else if (value.toLowerCase() === "s") root.snapshotSelected()
-        else if (value.toLowerCase() === "r") root.askRestore()
-        else if (value.toLowerCase() === "y" && root.restoringConfirmation) root.confirmRestore()
-        else if (value.toLowerCase() === "n" && root.restoringConfirmation) root.cancelRestore()
+        if (root.settingsOpen) {
+          if (value.toLowerCase() === "b") root.submitIssue("bug")
+          else if (value.toLowerCase() === "f") root.submitIssue("feature")
+          return
+        }
+        var action = HelpNavigation.textAction(root.helpOpen, root.restoringConfirmation, value)
+        if (action === "showHelp") root.showHelp()
+        else if (action === "closeHelp") root.closeHelp()
+        else if (action === "check") root.checkSelected()
+        else if (action === "snapshot") root.snapshotSelected()
+        else if (action === "restore") root.askRestore()
+        else if (action === "showSettings") root.showSettings()
+        else if (action === "confirmRestore") root.confirmRestore()
+        else if (action === "cancelRestore") root.cancelRestore()
       }
       onCloseRequested: {
-        if (root.restoringConfirmation) root.cancelRestore()
+        if (root.settingsOpen) {
+          root.closeSettings()
+          return
+        }
+        var action = HelpNavigation.escapeAction(root.helpOpen, root.restoringConfirmation)
+        if (action === "closeHelp") root.closeHelp()
+        else if (action === "cancelRestore") root.cancelRestore()
         else root.close()
       }
 
       Flickable {
         anchors.fill: parent
+        visible: !root.helpOpen && !root.settingsOpen
+        enabled: visible
         contentWidth: width
         contentHeight: content.implicitHeight
         clip: true
@@ -272,15 +363,54 @@ BarWidget {
         LayoutMirroring.enabled: Commons.I18n.rightToLeft
         LayoutMirroring.childrenInherit: true
 
-        Text {
+        RowLayout {
           width: parent.width
-          textFormat: Text.PlainText
-          text: strings.t("title")
-          color: Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.subtitle
-          font.bold: true
-          wrapMode: Text.WordWrap
+          spacing: Style.space(8)
+
+          Text {
+            textFormat: Text.PlainText
+            text: root.pluginIcon
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.icon
+            Layout.alignment: Qt.AlignVCenter
+          }
+
+          Text {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            text: strings.t("title")
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+            wrapMode: Text.WordWrap
+            Layout.alignment: Qt.AlignVCenter
+          }
+
+          Ui.Button {
+            objectName: "settingsButton"
+            iconText: "󰒓"
+            tooltipText: strings.t("settingsButton")
+            foreground: Commons.Color.popups.text
+            enabled: !root.restoringConfirmation
+            Accessible.role: Accessible.Button
+            Accessible.name: strings.t("settingsButton")
+            Layout.alignment: Qt.AlignVCenter
+            onClicked: root.showSettings()
+          }
+
+          Ui.Button {
+            objectName: "helpButton"
+            iconText: "󰘥"
+            tooltipText: strings.t("helpButton")
+            foreground: Commons.Color.popups.text
+            enabled: !root.restoringConfirmation
+            Accessible.role: Accessible.Button
+            Accessible.name: strings.t("helpButton")
+            Layout.alignment: Qt.AlignVCenter
+            onClicked: root.showHelp()
+          }
         }
 
         Text {
@@ -616,6 +746,86 @@ BarWidget {
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.WordWrap
         }
+        }
+      }
+
+      Flickable {
+        id: helpScroll
+        anchors.fill: parent
+        visible: root.helpOpen
+        enabled: visible
+        contentWidth: width
+        contentHeight: helpContent.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        QQC.ScrollBar.vertical: QQC.ScrollBar {}
+
+        HelpContent {
+          id: helpContent
+          width: parent.width
+          onCloseRequested: root.closeHelp()
+        }
+      }
+
+      Flickable {
+        anchors.fill: parent
+        visible: root.settingsOpen
+        enabled: visible
+        contentWidth: width
+        contentHeight: settingsContent.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        QQC.ScrollBar.vertical: QQC.ScrollBar {}
+
+        Column {
+          id: settingsContent
+          width: parent.width
+          spacing: Style.space(10)
+          LayoutMirroring.enabled: Commons.I18n.rightToLeft
+          LayoutMirroring.childrenInherit: true
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("settingsTitle")
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+          }
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("issueInstructions").arg(root.ownVersion || strings.t("unknown"))
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            wrapMode: Text.WordWrap
+          }
+          QQC.Button {
+            objectName: "bugReportButton"
+            text: strings.t("reportBug")
+            onClicked: root.submitIssue("bug")
+          }
+          QQC.Button {
+            objectName: "featureRequestButton"
+            text: strings.t("requestFeature")
+            onClicked: root.submitIssue("feature")
+          }
+          Text {
+            width: parent.width
+            visible: root.statusMessage !== ""
+            textFormat: Text.PlainText
+            text: root.statusMessage
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+          QQC.Button {
+            text: strings.t("settingsBack")
+            onClicked: root.closeSettings()
+          }
         }
       }
     }

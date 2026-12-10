@@ -38,7 +38,7 @@ class PluginManagerTests(unittest.TestCase):
         text = '<img src="https://example.invalid/pixel">'
         self.assertEqual(plugin_manager.display_text(text), text)
         self.assertEqual(plugin_manager.display_text("x" * 400, 40), "x" * 40)
-        qml = (ROOT / "BarWidget.qml").read_text(encoding="utf-8")
+        qml = (ROOT / "ManagerWidget.qml").read_text(encoding="utf-8")
         self.assertIn("textFormat: Text.PlainText", qml)
 
     def test_upstream_requires_public_https_github_without_credentials(self):

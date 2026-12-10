@@ -53,12 +53,20 @@ No dependencies are added. Run:
 
 ```sh
 python3 -m unittest discover -s tests
+node --test tests/test_help_navigation.js tests/test_issue_links.js
 omarchy plugin validate .
-qmllint -I "$OMARCHY_PATH/shell" BarWidget.qml
+qmllint -I "$OMARCHY_PATH/shell" ManagerWidget.qml HelpContent.qml
 omarchy agent look plugin .
 ```
 
+Open the in-panel guide with **Help (?)** or `?`; use Escape or Back to return.
 The panel is keyboard-operated: Up/Down or `j`/`k` selects a plugin; `C`
 checks, `S` saves a rollback point, `R` starts the restore confirmation, and
 `Y`/`N` confirms/cancels. Escape closes or cancels confirmation. No background
 network polling is used.
+
+The settings button offers bug reports and feature requests. Each opens a
+GitHub issue draft in your browser with this plugin's manifest version and the
+appropriate template; review and submit it yourself. Press `G` to open
+settings; there, `B` opens the bug report, `F` opens the feature request, and
+Escape returns to the panel.

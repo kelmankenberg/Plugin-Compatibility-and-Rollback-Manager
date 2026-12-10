@@ -8,7 +8,7 @@
   "description": "Review third-party plugin metadata, check upstream revisions, and keep explicit local rollback snapshots.",
   "kinds": ["bar-widget"],
   "entryPoints": {
-    "barWidget": "BarWidget.qml"
+    "barWidget": "ManagerWidget.qml"
   },
   "barWidget": {
     "displayName": "Plugin Compatibility",
