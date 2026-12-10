@@ -17,6 +17,7 @@ BarWidget {
 
   property bool panelOpen: false
   property bool restoringConfirmation: false
+  property bool deletingConfirmation: false
   property bool helpOpen: false
   property bool settingsOpen: false
   property int selectedIndex: 0
@@ -31,6 +32,7 @@ BarWidget {
   readonly property bool opened: panelOpen
   readonly property bool popoutSwitchClosing: panel.popoutSwitchClosing
   readonly property bool busy: listProcess.running || actionProcess.running || copyProcess.running
+  readonly property bool confirming: restoringConfirmation || deletingConfirmation
   readonly property string helperPath: decodeURIComponent(Qt.resolvedUrl("bin/plugin_manager.py").toString()
     .replace(/^file:\/\//, ""))
   readonly property var selectedPlugin: selectedIndex >= 0 && selectedIndex < plugins.length
@@ -50,13 +52,14 @@ BarWidget {
 
   function open() {
     restoringConfirmation = false
+    deletingConfirmation = false
     helpOpen = false
     settingsOpen = false
     panelOpen = true
     refresh()
   }
   function showHelp() {
-    if (restoringConfirmation) return
+    if (confirming) return
     helpOpen = true
     helpScroll.contentY = 0
     keyCatcher.forceActiveFocus()
@@ -66,7 +69,7 @@ BarWidget {
     keyCatcher.forceActiveFocus()
   }
   function showSettings() {
-    if (restoringConfirmation) return
+    if (confirming) return
     statusMessage = ""
     settingsOpen = true
     keyCatcher.forceActiveFocus()
@@ -98,12 +101,26 @@ BarWidget {
       not_git_managed: "errorNotGitManaged",
       snapshot_limit_reached: "errorSnapshotLimit",
       snapshot_write_failed: "errorSnapshotWrite",
-      restore_failed: "errorRestore"
+      snapshot_cleanup_failed: "errorSnapshotCleanup",
+      restore_stage_cleanup_failed: "errorRestoreStageCleanup",
+      restore_failed: "errorRestore",
+      snapshot_manifest_invalid: "errorSnapshotManifest",
+      snapshot_invalid_git: "errorSnapshotGit",
+      atomic_restore_unsupported: "errorAtomicRestore",
+      operation_in_progress: "errorOperationInProgress",
+      restore_in_progress: "errorRestorePending",
+      plugin_changed_during_snapshot: "errorChangedDuringOperation",
+      plugin_changed_during_restore: "errorChangedDuringOperation",
+      filesystem_error: "errorFilesystem",
+      snapshot_delete_failed: "errorSnapshotDelete",
+      snapshot_delete_incomplete: "errorSnapshotDeleteIncomplete",
+      delete_in_progress: "errorDeletePending"
     }
     return labels[code] ? strings.t(labels[code]) : strings.t("error").arg(code)
   }
   function close() {
     restoringConfirmation = false
+    deletingConfirmation = false
     helpOpen = false
     settingsOpen = false
     panelOpen = false
@@ -114,6 +131,7 @@ BarWidget {
   }
   function closeForPopoutSwitch() {
     restoringConfirmation = false
+    deletingConfirmation = false
     helpOpen = false
     settingsOpen = false
     panelOpen = false
@@ -152,16 +170,36 @@ BarWidget {
     invoke(["snapshot", selectedPlugin.id], "snapshot")
   }
   function askRestore() {
-    if (selectedPlugin && selectedSnapshot) restoringConfirmation = true
+    if (!busy && !confirming && selectedPlugin && selectedSnapshot) restoringConfirmation = true
   }
   function cancelRestore() {
     restoringConfirmation = false
+    deletingConfirmation = false
   }
   function confirmRestore() {
     if (!selectedPlugin || !selectedSnapshot || !validPluginId(selectedPlugin.id)
         || !/^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}(?:-[0-9]{1,4})?$/.test(selectedSnapshot.id)) return
     restoringConfirmation = false
     invoke(["restore", selectedPlugin.id, selectedSnapshot.id], "restore")
+  }
+  function askDelete() {
+    if (!busy && !confirming && selectedPlugin && selectedSnapshot) deletingConfirmation = true
+  }
+  function confirmDelete() {
+    if (!selectedPlugin || !selectedSnapshot || !validPluginId(selectedPlugin.id)
+        || !/^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}(?:-[0-9]{1,4})?$/.test(selectedSnapshot.id)) return
+    deletingConfirmation = false
+    invoke(["delete", selectedPlugin.id, selectedSnapshot.id], "delete")
+  }
+  function snapshotStorage() {
+    if (!selectedPlugin || !Array.isArray(selectedPlugin.snapshots)) return strings.t("unknown")
+    var total = 0
+    for (var i = 0; i < selectedPlugin.snapshots.length; i++) {
+      var size = selectedPlugin.snapshots[i].size_bytes
+      if (typeof size !== "number" || size < 0) return strings.t("unknown")
+      total += size
+    }
+    return Commons.I18n.formatNumber(total / (1024 * 1024), 1)
   }
   function parseFailure(text) {
     try {
@@ -206,6 +244,9 @@ BarWidget {
         statusMessage = strings.t("snapshotComplete").arg(String(value.id || "unknown"))
       } else if (lastAction === "restore") {
         statusMessage = strings.t("restoreComplete").arg(String(value.id || "unknown"))
+        if (value.cleanup_pending) statusMessage += "\n" + strings.t("restoreCleanupPending")
+      } else if (lastAction === "delete") {
+        statusMessage = strings.t("deleteComplete").arg(String(value.id || "unknown"))
       }
       refresh()
     } catch (error) {
@@ -294,6 +335,7 @@ BarWidget {
 
   KeyboardPanel {
     id: panel
+    objectName: "managerPanel"
     anchorItem: button
     owner: root
     bar: root.bar
@@ -314,12 +356,12 @@ BarWidget {
           if (dy) helpScroll.contentY = Math.max(0, Math.min(
             helpScroll.contentHeight - helpScroll.height, helpScroll.contentY + dy * Style.space(64)))
         }
-        else if (root.restoringConfirmation) return
+        else if (root.confirming) return
         else if (dy) root.moveSelection(dy)
         else root.moveSnapshot(dx)
       }
       onActivateRequested: {
-        if (!root.helpOpen && !root.settingsOpen && !root.restoringConfirmation) root.checkSelected()
+        if (!root.helpOpen && !root.settingsOpen && !root.confirming) root.checkSelected()
       }
       onTextKey: function(value) {
         if (root.settingsOpen) {
@@ -327,14 +369,18 @@ BarWidget {
           else if (value.toLowerCase() === "f") root.submitIssue("feature")
           return
         }
-        var action = HelpNavigation.textAction(root.helpOpen, root.restoringConfirmation, value)
+        var action = HelpNavigation.textAction(root.helpOpen, root.confirming, value)
         if (action === "showHelp") root.showHelp()
         else if (action === "closeHelp") root.closeHelp()
         else if (action === "check") root.checkSelected()
         else if (action === "snapshot") root.snapshotSelected()
         else if (action === "restore") root.askRestore()
+        else if (action === "delete") root.askDelete()
         else if (action === "showSettings") root.showSettings()
-        else if (action === "confirmRestore") root.confirmRestore()
+        else if (action === "confirmRestore") {
+          if (root.deletingConfirmation) root.confirmDelete()
+          else root.confirmRestore()
+        }
         else if (action === "cancelRestore") root.cancelRestore()
       }
       onCloseRequested: {
@@ -342,7 +388,7 @@ BarWidget {
           root.closeSettings()
           return
         }
-        var action = HelpNavigation.escapeAction(root.helpOpen, root.restoringConfirmation)
+        var action = HelpNavigation.escapeAction(root.helpOpen, root.confirming)
         if (action === "closeHelp") root.closeHelp()
         else if (action === "cancelRestore") root.cancelRestore()
         else root.close()
@@ -393,7 +439,7 @@ BarWidget {
             iconText: "󰒓"
             tooltipText: strings.t("settingsButton")
             foreground: Commons.Color.popups.text
-            enabled: !root.restoringConfirmation
+            enabled: !root.confirming
             Accessible.role: Accessible.Button
             Accessible.name: strings.t("settingsButton")
             Layout.alignment: Qt.AlignVCenter
@@ -405,7 +451,7 @@ BarWidget {
             iconText: "󰘥"
             tooltipText: strings.t("helpButton")
             foreground: Commons.Color.popups.text
-            enabled: !root.restoringConfirmation
+            enabled: !root.confirming
             Accessible.role: Accessible.Button
             Accessible.name: strings.t("helpButton")
             Layout.alignment: Qt.AlignVCenter
@@ -500,6 +546,7 @@ BarWidget {
             }
             MouseArea {
               anchors.fill: parent
+              enabled: !root.confirming
               onClicked: {
                 root.selectedIndex = index
                 root.selectedSnapshotIndex = 0
@@ -574,6 +621,17 @@ BarWidget {
             Text {
               width: parent.width
               textFormat: Text.PlainText
+              text: !root.selectedPlugin ? "" : root.selectedPlugin.checkout_status === "clean"
+                ? strings.t("checkoutClean") : root.selectedPlugin.checkout_status === "modified"
+                ? strings.t("checkoutModified") : strings.t("checkoutUnknown")
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
               text: root.selectedPlugin
                 ? strings.t("compatibility").arg(String(root.selectedPlugin.compatibility)) : ""
               color: Commons.Color.popups.text
@@ -611,17 +669,17 @@ BarWidget {
           }
         }
 
-        Row {
+        Flow {
           width: parent.width
           spacing: Style.space(6)
           QQC.Button {
             text: strings.t("check")
-            enabled: !root.busy && !!root.selectedPlugin
+            enabled: !root.busy && !root.confirming && !!root.selectedPlugin
             onClicked: root.checkSelected()
           }
           QQC.Button {
             text: strings.t("snapshot")
-            enabled: !root.busy && !!root.selectedPlugin
+            enabled: !root.busy && !root.confirming && !!root.selectedPlugin
             onClicked: root.snapshotSelected()
           }
         }
@@ -662,6 +720,16 @@ BarWidget {
           spacing: Style.space(4)
           Text {
             width: parent.width
+            visible: !!root.selectedPlugin
+            textFormat: Text.PlainText
+            text: strings.t("snapshotStorage").arg(root.snapshotStorage())
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+          Text {
+            width: parent.width
             textFormat: Text.PlainText
             text: strings.t("noSnapshots")
             visible: !root.selectedPlugin || !root.selectedPlugin.snapshots
@@ -687,7 +755,7 @@ BarWidget {
                 anchors.margins: Style.space(4)
                 textFormat: Text.PlainText
                 text: strings.t("snapshotLabel").arg(String(modelData.created_at))
-                  .arg(String(modelData.commit))
+                  .arg(String(modelData.commit)) + (modelData.kind === "safety" ? strings.t("safetyTag") : "")
                 color: Commons.Color.popups.text
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
@@ -695,19 +763,25 @@ BarWidget {
               }
               MouseArea {
                 anchors.fill: parent
+                enabled: !root.confirming
                 onClicked: root.selectedSnapshotIndex = index
               }
             }
           }
         }
 
-        Row {
+        Flow {
           width: parent.width
           spacing: Style.space(6)
           QQC.Button {
             text: strings.t("restore")
-            enabled: !root.busy && !!root.selectedSnapshot && !root.restoringConfirmation
+            enabled: !root.busy && !!root.selectedSnapshot && !root.confirming
             onClicked: root.askRestore()
+          }
+          QQC.Button {
+            text: strings.t("deleteSnapshot")
+            enabled: !root.busy && !!root.selectedSnapshot && !root.confirming
+            onClicked: root.askDelete()
           }
           QQC.Button {
             text: strings.t("copyDiagnostics")
@@ -718,20 +792,29 @@ BarWidget {
 
         Column {
           width: parent.width
-          visible: root.restoringConfirmation
+          visible: root.confirming
           spacing: Style.space(6)
           Text {
             width: parent.width
             textFormat: Text.PlainText
-            text: strings.t("confirmRestore")
+            text: root.deletingConfirmation
+              ? strings.t("confirmDelete").arg(root.selectedSnapshot ? root.selectedSnapshot.id : "")
+              : strings.t("confirmRestore")
             color: Commons.Color.popups.text
             font.family: Style.font.family
             font.pixelSize: Style.font.body
             wrapMode: Text.WordWrap
           }
-          Row {
+          Flow {
+            width: parent.width
             spacing: Style.space(6)
-            QQC.Button { text: strings.t("confirmYes"); onClicked: root.confirmRestore() }
+            QQC.Button {
+              text: root.deletingConfirmation ? strings.t("confirmDeleteYes") : strings.t("confirmYes")
+              onClicked: {
+                if (root.deletingConfirmation) root.confirmDelete()
+                else root.confirmRestore()
+              }
+            }
             QQC.Button { text: strings.t("confirmNo"); onClicked: root.cancelRestore() }
           }
         }

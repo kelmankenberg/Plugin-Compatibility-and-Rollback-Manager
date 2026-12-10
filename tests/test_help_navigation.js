@@ -21,3 +21,10 @@ test("help prevents plugin actions and cannot bypass a pending confirmation", ()
   assert.equal(textAction(false, true, "n"), "cancelRestore");
   assert.equal(escapeAction(false, true), "cancelRestore");
 });
+
+test("delete requires the same confirmation flow as restore", () => {
+  assert.equal(textAction(false, false, "d"), "delete");
+  assert.equal(textAction(false, true, "d"), "");
+  assert.equal(textAction(false, true, "y"), "confirmRestore");
+  assert.equal(escapeAction(false, true), "cancelRestore");
+});

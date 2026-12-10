@@ -1,10 +1,12 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +17,16 @@ SPEC.loader.exec_module(plugin_manager)
 
 
 class PluginManagerTests(unittest.TestCase):
+    def test_translation_catalogs_have_matching_keys_and_placeholders(self):
+        english = json.loads((ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
+        for language in ("de", "es"):
+            translated = json.loads((ROOT / "i18n" / f"{language}.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(translated), set(english))
+            for key, text in english.items():
+                with self.subTest(language=language, key=key):
+                    self.assertEqual(set(re.findall(r"%\d+", text)),
+                                     set(re.findall(r"%\d+", translated[key])))
+
     def test_revision_requires_a_full_hex_object_id(self):
         revision = "A" * 40
         self.assertEqual(plugin_manager.parse_revision(revision), "a" * 40)
@@ -64,6 +76,22 @@ class PluginManagerTests(unittest.TestCase):
             "git@github.com:team/widget",
         )
 
+    def test_checkout_status_detects_tracked_and_untracked_changes_without_a_remote(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            _, _, plugin = self.make_checkout(Path(temporary))
+            metadata = plugin_manager.git_metadata(plugin)
+            self.assertEqual(metadata["checkout_status"], "clean")
+            self.assertNotEqual(metadata["commit"], "unknown")
+            self.assertEqual(metadata["repository"], "unknown")
+            (plugin / "untracked").write_text("new")
+            self.assertEqual(plugin_manager.git_metadata(plugin)["checkout_status"], "modified")
+            (plugin / "untracked").unlink()
+            (plugin / "source.txt").write_text("changed")
+            self.assertEqual(plugin_manager.git_metadata(plugin)["checkout_status"], "modified")
+            with mock.patch.object(plugin_manager, "git_output",
+                                   side_effect=plugin_manager.ManagerError("command_failed")):
+                self.assertEqual(plugin_manager.git_metadata(plugin)["checkout_status"], "unknown")
+
     def test_explicit_snapshot_restore_returns_the_checkout_to_saved_revision(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -72,7 +100,9 @@ class PluginManagerTests(unittest.TestCase):
             plugin = plugins / "example.plugin"
             plugin.mkdir(parents=True)
             (plugin / "manifest.json").write_text(
-                json.dumps({"id": "example.plugin", "name": "Example", "version": "1.0"}),
+                json.dumps({"schemaVersion": 1, "id": "example.plugin", "name": "Example",
+                            "version": "1.0", "kinds": ["bar-widget"],
+                            "entryPoints": {"barWidget": "source.txt"}}),
                 encoding="utf-8",
             )
             (plugin / "source.txt").write_text("revision one", encoding="utf-8")
@@ -105,6 +135,186 @@ class PluginManagerTests(unittest.TestCase):
             self.assertEqual(restored["commit"], saved_revision)
             self.assertEqual(current_revision, saved_revision)
             self.assertEqual((plugin / "source.txt").read_text(encoding="utf-8"), "revision one")
+
+    def test_restore_keeps_replacement_if_old_tree_cleanup_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            snapshot = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            self.commit_file(plugin, "new")
+            real_rmtree = plugin_manager.shutil.rmtree
+
+            def failing_cleanup(path, *args, **kwargs):
+                if Path(path).name.startswith(".restore-"):
+                    (Path(path) / "source.txt").unlink()
+                    raise OSError("simulated partial cleanup")
+                return real_rmtree(path, *args, **kwargs)
+
+            with mock.patch.object(plugin_manager.shutil, "rmtree", side_effect=failing_cleanup):
+                result = plugin_manager.restore_snapshot("example.plugin", snapshot["id"], plugins, state)
+            self.assertTrue(result["cleanup_pending"])
+            self.assertEqual((plugin / "source.txt").read_text(), "old")
+            self.assertEqual(len(plugin_manager.list_snapshots(state, "example.plugin")), 2)
+
+    def test_failed_exchange_keeps_original_and_safety_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            snapshot = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            self.commit_file(plugin, "new")
+            with mock.patch.object(plugin_manager, "exchange_directories",
+                                   side_effect=plugin_manager.ManagerError("atomic_restore_unsupported")):
+                with self.assertRaisesRegex(plugin_manager.ManagerError, "atomic_restore_unsupported"):
+                    plugin_manager.restore_snapshot("example.plugin", snapshot["id"], plugins, state)
+            self.assertEqual((plugin / "source.txt").read_text(), "new")
+            self.assertEqual(len(plugin_manager.list_snapshots(state, "example.plugin")), 2)
+
+    def test_interruption_after_exchange_retains_original_and_safety_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            snapshot = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            self.commit_file(plugin, "new")
+            exchange = plugin_manager.exchange_directories
+
+            def interrupted(first, second):
+                exchange(first, second)
+                raise SystemExit("simulated interruption")
+
+            with mock.patch.object(plugin_manager, "exchange_directories", side_effect=interrupted):
+                with self.assertRaises(SystemExit):
+                    plugin_manager.restore_snapshot("example.plugin", snapshot["id"], plugins, state)
+            self.assertEqual((plugin / "source.txt").read_text(), "old")
+            retained = list(plugins.glob(".restore-example.plugin-*"))
+            self.assertEqual(len(retained), 1)
+            self.assertEqual((retained[0] / "source.txt").read_text(), "new")
+            self.assertEqual(len(plugin_manager.list_snapshots(state, "example.plugin")), 2)
+
+    def test_restore_reserves_a_safety_slot_and_rejects_invalid_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(plugin_manager, "MAX_SNAPSHOTS", 1):
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            snapshot = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            self.commit_file(plugin, "new")
+            result = plugin_manager.restore_snapshot("example.plugin", snapshot["id"], plugins, state)
+            self.assertFalse(result["cleanup_pending"])
+            self.assertEqual(len(plugin_manager.list_snapshots(state, "example.plugin")), 2)
+            with self.assertRaisesRegex(plugin_manager.ManagerError, "snapshot_limit_reached"):
+                plugin_manager.restore_snapshot("example.plugin", snapshot["id"], plugins, state)
+            self.assertEqual((plugin / "source.txt").read_text(), "old")
+
+    def test_restore_rejects_invalid_snapshot_before_replacing_plugin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            snapshot = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            self.commit_file(plugin, "new")
+            payload = state / "snapshots" / "example.plugin" / snapshot["id"] / "payload"
+            (payload / "source.txt").unlink()
+            with self.assertRaisesRegex(plugin_manager.ManagerError, "snapshot_manifest_invalid"):
+                plugin_manager.restore_snapshot("example.plugin", snapshot["id"], plugins, state)
+            self.assertEqual((plugin / "source.txt").read_text(), "new")
+            self.assertEqual(len(plugin_manager.list_snapshots(state, "example.plugin")), 1)
+
+    def test_restore_rejects_modified_snapshot_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            snapshot = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            self.commit_file(plugin, "new")
+            payload = state / "snapshots" / "example.plugin" / snapshot["id"] / "payload"
+            (payload / "source.txt").write_text("corrupted")
+            with self.assertRaisesRegex(plugin_manager.ManagerError, "snapshot_invalid_git"):
+                plugin_manager.restore_snapshot("example.plugin", snapshot["id"], plugins, state)
+            self.assertEqual((plugin / "source.txt").read_text(), "new")
+            self.assertEqual(len(plugin_manager.list_snapshots(state, "example.plugin")), 1)
+
+    def test_safety_snapshot_preserves_current_ignored_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            (plugin / ".git" / "info" / "exclude").write_text("private.txt\n")
+            (plugin / "private.txt").write_text("before")
+            snapshot = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            (plugin / "private.txt").write_text("current")
+            plugin_manager.restore_snapshot("example.plugin", snapshot["id"], plugins, state)
+            self.assertEqual((plugin / "private.txt").read_text(), "before")
+            safety = next(item for item in plugin_manager.list_snapshots(state, "example.plugin")
+                          if item["id"] != snapshot["id"])
+            self.assertEqual((state / "snapshots" / "example.plugin" / safety["id"] /
+                              "payload" / "private.txt").read_text(), "current")
+
+    def test_operations_for_same_plugin_are_exclusive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, _ = self.make_checkout(Path(temporary))
+            with plugin_manager.plugin_lock(state, "example.plugin"):
+                with self.assertRaisesRegex(plugin_manager.ManagerError, "operation_in_progress"):
+                    plugin_manager.save_snapshot("example.plugin", plugins, state)
+
+    def test_delete_is_scoped_to_the_selected_snapshot_and_frees_capacity(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(plugin_manager, "MAX_SNAPSHOTS", 1):
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            first = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            self.commit_file(plugin, "new")
+            plugin_manager.restore_snapshot("example.plugin", first["id"], plugins, state)
+            snapshots = plugin_manager.list_snapshots(state, "example.plugin")
+            self.assertEqual(len(snapshots), 2)
+            self.assertTrue(all(isinstance(item["size_bytes"], int) for item in snapshots))
+            self.assertEqual(sum(item["kind"] == "safety" for item in snapshots), 1)
+            with self.assertRaisesRegex(plugin_manager.ManagerError, "invalid_snapshot_id"):
+                plugin_manager.delete_snapshot("example.plugin", "../other", state)
+            plugin_manager.delete_snapshot("example.plugin", first["id"], state)
+            remaining = plugin_manager.list_snapshots(state, "example.plugin")
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual((plugin / "source.txt").read_text(), "old")
+            plugin_manager.restore_snapshot("example.plugin", remaining[0]["id"], plugins, state)
+
+    def test_failed_delete_leaves_explicitly_named_remnants(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, _ = self.make_checkout(Path(temporary))
+            snapshot = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            with mock.patch.object(plugin_manager.shutil, "rmtree", side_effect=OSError("denied")):
+                with self.assertRaisesRegex(plugin_manager.ManagerError, "snapshot_delete_incomplete"):
+                    plugin_manager.delete_snapshot("example.plugin", snapshot["id"], state)
+            pending = state / "snapshots" / "example.plugin" / (".delete-" + snapshot["id"])
+            self.assertTrue(pending.is_dir())
+
+    def test_upstream_comparison_and_failure_are_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            subprocess.run(["git", "-C", str(plugin), "remote", "add", "origin",
+                            "https://github.com/acme/widget.git"], check=True)
+            upstream = "a" * 40
+            responses = [
+                {"default_branch": "main"},
+                {"sha": upstream, "commit": {"message": "Latest"}},
+                {"status": "ahead", "total_commits": 1,
+                 "commits": [{"commit": {"message": "Update\nDetails"}}]},
+            ]
+            with mock.patch.object(plugin_manager, "user_paths", return_value=(plugins, state)):
+                with mock.patch.object(plugin_manager, "github_json", side_effect=responses):
+                    result = plugin_manager.check_upstream("example.plugin")
+                self.assertEqual(result["status"], "newer_upstream")
+                self.assertIn("Update", result["summary"])
+                self.assertEqual(plugin_manager.read_state(state)["last_checks"]["example.plugin"], result)
+                with mock.patch.object(plugin_manager, "github_json",
+                                       side_effect=plugin_manager.ManagerError("github_http_403")):
+                    with self.assertRaisesRegex(plugin_manager.ManagerError, "github_http_403"):
+                        plugin_manager.check_upstream("example.plugin")
+                self.assertEqual(plugin_manager.read_state(state)["last_checks"]["example.plugin"], result)
+
+    def make_checkout(self, base):
+        plugins, state = base / "plugins", base / "state"
+        plugin = plugins / "example.plugin"
+        plugin.mkdir(parents=True)
+        (plugin / "manifest.json").write_text(json.dumps({
+            "schemaVersion": 1, "id": "example.plugin", "name": "Example", "version": "1.0",
+            "kinds": ["bar-widget"], "entryPoints": {"barWidget": "source.txt"},
+        }))
+        (plugin / "source.txt").write_text("old")
+        for args in (["init", "-q"], ["config", "user.name", "Test"],
+                     ["config", "user.email", "test@example.invalid"], ["add", "."],
+                     ["commit", "-qm", "initial"]):
+            subprocess.run(["git", "-C", str(plugin), *args], check=True)
+        return plugins, state, plugin
+
+    def commit_file(self, plugin, contents):
+        (plugin / "source.txt").write_text(contents)
+        subprocess.run(["git", "-C", str(plugin), "add", "source.txt"], check=True)
+        subprocess.run(["git", "-C", str(plugin), "commit", "-qm", "change"], check=True)
 
 
 if __name__ == "__main__":

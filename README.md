@@ -1,55 +1,113 @@
 # Plugin Compatibility and Rollback Manager
 
-A source-only Omarchy shell plugin for inspecting third-party plugin metadata,
-checking a public GitHub repository on demand, and saving/restoring explicit
-local snapshots. This project has not been installed or enabled.
+Inspect third-party Omarchy plugins, check supported public GitHub repositories
+on demand, and save and restore local rollback points.
+
+![Manager panel with example plugin data](preview.png)
+
+The preview uses fictional plugin data.
+
+Community plugins run as unsandboxed code. A listing, compatibility claim,
+successful check, or rollback point is **not** a security audit or guarantee.
+
+## Requirements and installation
+
+Tested with Omarchy 4.6.0; other versions have not been verified. Requires
+Omarchy's shell and plugin CLI, Python 3 and Git. Copying diagnostics also
+requires `wl-copy`; feedback drafts require a configured browser.
+
+Review the repository before installing. To install and enable:
+
+```sh
+omarchy plugin add https://github.com/kelmankenberg/Plugin-Compatibility-and-Rollback-Manager.git --enable
+```
+
+If needed, place the widget with:
+
+```sh
+omarchy bar put kel.plugin-compatibility --section right
+```
+
+Click the puzzle icon to open the panel. Its **Help** button or `?` explains
+the controls. `G` opens settings and feedback; the browser opens a draft for
+review and the user submits it. No report is sent automatically.
 
 ## What it can establish
 
-- Installed status and first-party/third-party classification come from
-  `omarchy plugin list --json`.
-- Name and version come from the installed manifest. The source repository and
-  commit are shown only when discoverable in a Git-managed plugin checkout.
-- Compatibility is read only from a compatibility declaration in the manifest;
-  it is displayed as an unverified claim. If no declaration exists, the value
-  is `unknown`. A marketplace listing or successful check is not a safety or
-  compatibility guarantee.
-- The last check time is recorded locally. The host does not expose a reliable
-  per-plugin install/update timestamp, so that value is `unknown`.
+- Installed status comes from `omarchy plugin list --json`; built-in plugins
+  are excluded. Name and version come from the installed manifest.
+- Repository and Git HEAD are displayed only when discoverable. Checkout
+  status identifies tracked or untracked changes, not ignored files; HEAD
+  does not necessarily describe the installed files.
+- Compatibility comes from a manifest declaration and is an unverified claim,
+  not a compatibility test. Missing information is `unknown`.
+- The host does not expose a reliable per-plugin update timestamp. Commit
+  dates are not installation dates.
 
-The manager checks only public `https://api.github.com` endpoints for a
-validated `https://github.com/<owner>/<repository>` origin. A check happens
-only after the user asks for it, has an eight-second timeout and a 64 KiB
-response limit, and reads repository/default-branch/commit metadata only. It
-does not download plugin files or execute plugin code. Untrusted metadata is
-length-bounded and rendered as plain text.
+Checks contact public GitHub API endpoints only when requested. They compare
+the installed Git HEAD to the repository's default branch, with a timeout and
+response limit. They do not download plugin files or execute plugin code.
+Only public `https://github.com/<owner>/<repository>` origins are supported;
+SSH, private repositories, other hosts and URLs containing credentials are
+not supported. A saved check can become stale; check again before acting.
 
-## Update and rollback limits
+## Updates and rollback
 
-Omarchy 4.6.0 exposes `omarchy plugin update [id] [--yes]`. Its update command
-fetches the remote head itself, previews a diff in its own interactive flow,
-and rolls back only if host validation fails. It has no interface to apply a
-specific previously reviewed commit or restore a user-selected revision.
-Consequently, this plugin does not apply updates or claim to enforce a
-reviewed-revision guarantee. Use the host CLI only after reviewing its diff.
+This manager does **not** apply updates. In Omarchy 4.6, the host update
+command fetches the remote head itself, so it may differ from the revision
+you checked. Save a rollback point first, then review the host's interactive
+diff:
 
-Before that manual update, use **Save rollback point**. Snapshots are local,
-explicit, and limited to clean Git-managed plugin directories with no
-symlinks, special files, or configured Git filters; each is capped at 64 MiB
-and 5,000 entries. Restoring requires a second explicit confirmation and saves
-a safety snapshot of the current files first. Snapshots include the complete
-plugin checkout, including `.git`, and may contain private files; they are
-stored with user-only permissions under
-`~/.local/state/omarchy-plugin-compatibility-manager/`. There is no automatic
-cleanup.
+```sh
+omarchy plugin update PLUGIN_ID
+```
 
-Community plugins remain unsandboxed code running as the user. A compatibility
-declaration, marketplace presence, successful metadata check, or rollback
-snapshot is not a security audit.
+Updating this manager uses `omarchy plugin update kel.plugin-compatibility`.
+Preserve any local changes before updating; a dirty checkout can prevent the
+host update. Do not discard changes without reviewing them.
 
-## Development and validation
+Select a plugin and press `S` to save a point. Select a saved point and press
+`R`, then explicitly confirm with `Y` to restore. The manager validates the
+point and saves a safety snapshot before atomically exchanging directories.
+Atomic exchange must be supported by the filesystem. Restoring plugin files
+does not restore data stored elsewhere; a shell reload or restart may be
+needed for QML changes to take effect.
 
-No dependencies are added. Run:
+Snapshots require a clean, standard Git checkout. Symlinks, special files,
+Git filters, more than 5,000 entries or more than 64 MiB prevent snapshots.
+Ignored files are included even though Git does not report them as changes:
+restoring replaces them with their saved versions. The safety snapshot
+preserves the current checkout, subject to the same restrictions. Avoid
+changing plugin files while a snapshot or restore is running; other programs
+do not participate in this manager's per-plugin lock.
+
+Snapshots include `.git` and potentially private or ignored files. They are
+stored in `${XDG_STATE_HOME:-~/.local/state}/omarchy-plugin-compatibility-manager/`
+with user-only directory permissions. There is no automatic deletion. Each
+plugin has 20 normal slots plus one reserved safety slot; when all 21 are
+occupied, select an unneeded point, press `D` and confirm deletion before
+restoring again. The displayed payload size is approximate.
+
+After an interrupted restore or a cleanup warning, an old or staged directory
+named `.restore-PLUGIN_ID-PID` may remain under `~/.config/omarchy/plugins/`.
+The installed directory is not replaced with a partially cleaned directory.
+Review the retained files and safety snapshots before manually removing any
+such directory. Do not assume the temporary directory is complete.
+An interrupted or incomplete snapshot deletion can also leave a `.delete-`
+directory in that plugin's snapshot storage. Review its contents before
+removing them.
+
+## Removal
+
+```sh
+omarchy plugin remove kel.plugin-compatibility
+```
+
+Removing the plugin does not remove its separately stored snapshots. Review
+and remove the manager's state directory manually if those backups are no
+longer needed.
+
+## Development
 
 ```sh
 python3 -m unittest discover -s tests
@@ -59,14 +117,9 @@ qmllint -I "$OMARCHY_PATH/shell" ManagerWidget.qml HelpContent.qml
 omarchy agent look plugin .
 ```
 
-Open the in-panel guide with **Help (?)** or `?`; use Escape or Back to return.
-The panel is keyboard-operated: Up/Down or `j`/`k` selects a plugin; `C`
-checks, `S` saves a rollback point, `R` starts the restore confirmation, and
-`Y`/`N` confirms/cancels. Escape closes or cancels confirmation. No background
-network polling is used.
+The preview tool renders the bar widget, not the opened panel. Test panel
+interaction separately on a running Omarchy desktop.
 
-The settings button offers bug reports and feature requests. Each opens a
-GitHub issue draft in your browser with this plugin's manifest version and the
-appropriate template; review and submit it yourself. Press `G` to open
-settings; there, `B` opens the bug report, `F` opens the feature request, and
-Escape returns to the panel.
+## License
+
+[MIT](LICENSE).

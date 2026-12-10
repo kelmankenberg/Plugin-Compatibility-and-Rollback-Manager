@@ -10,6 +10,7 @@ function textAction(helpOpen, confirming, value) {
     case "c": return "check"
     case "s": return "snapshot"
     case "r": return "restore"
+    case "d": return "delete"
     case "g": return "showSettings"
     default: return ""
   }

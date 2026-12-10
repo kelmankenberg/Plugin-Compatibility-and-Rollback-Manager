@@ -4,7 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import ctypes
 import datetime as dt
+import errno
+import fcntl
 import json
 import os
 import re
@@ -18,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -35,7 +39,7 @@ MAX_TREE_ENTRIES = 5000
 MAX_TEXT = 240
 MAX_SNAPSHOTS = 20
 API_ROOT = "https://api.github.com"
-USER_AGENT = "Omarchy-Plugin-Compatibility-Manager/0.1"
+USER_AGENT = "Omarchy-Plugin-Compatibility-Manager/0.2.0"
 
 
 class ManagerError(Exception):
@@ -237,7 +241,7 @@ def read_manifest(plugin_dir: Path, plugin_id: str) -> dict[str, Any]:
     return data
 
 
-def git_metadata(plugin_dir: Path) -> dict[str, str]:
+def git_metadata(plugin_dir: Path) -> dict[str, Any]:
     git_dir = plugin_dir / ".git"
     if git_dir.is_symlink() or not git_dir.is_dir():
         return {
@@ -245,26 +249,38 @@ def git_metadata(plugin_dir: Path) -> dict[str, str]:
             "check_supported": False,
             "commit": "unknown",
             "commit_date": "unknown",
+            "checkout_status": "unknown",
         }
+    commit = None
+    remote = ""
+    commit_date = ""
+    checkout_status = "unknown"
     try:
         commit = parse_revision(git_output(plugin_dir, ["rev-parse", "--verify", "HEAD"]))
+        commit_date = git_output(plugin_dir, ["show", "-s", "--format=%cI", "HEAD"])
+    except ManagerError:
+        pass
+    try:
         remote = git_output(
             plugin_dir,
             ["config", "--no-includes", "--file", str(git_dir / "config"), "--get", "remote.origin.url"],
         )
-        commit_date = git_output(plugin_dir, ["show", "-s", "--format=%cI", "HEAD"])
     except ManagerError:
-        return {
-            "repository": "unknown",
-            "check_supported": False,
-            "commit": "unknown",
-            "commit_date": "unknown",
-        }
+        pass
+    try:
+        changes = git_output(plugin_dir, [
+            "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "status", "--porcelain=v1", "--untracked-files=all",
+        ])
+        checkout_status = "modified" if changes else "clean"
+    except ManagerError:
+        pass
     return {
-        "repository": display_repository(remote),
+        "repository": display_repository(remote) if remote else "unknown",
         "check_supported": github_repository(remote) is not None,
         "commit": commit or "unknown",
         "commit_date": display_text(commit_date, 40) if commit_date else "unknown",
+        "checkout_status": checkout_status,
     }
 
 
@@ -298,9 +314,9 @@ def write_state(state_root: Path, state: dict[str, Any]) -> None:
             os.unlink(temporary)
 
 
-def list_snapshots(state_root: Path, plugin_id: str) -> list[dict[str, str]]:
+def list_snapshots(state_root: Path, plugin_id: str) -> list[dict[str, Any]]:
     folder = state_root / "snapshots" / plugin_id
-    if folder.is_symlink() or not folder.is_dir():
+    if state_root.is_symlink() or (state_root / "snapshots").is_symlink() or folder.is_symlink() or not folder.is_dir():
         return []
     snapshots = []
     for entry in sorted(folder.iterdir(), reverse=True):
@@ -315,15 +331,20 @@ def list_snapshots(state_root: Path, plugin_id: str) -> list[dict[str, str]]:
             continue
         if not isinstance(metadata, dict) or metadata.get("plugin_id") != plugin_id:
             continue
+        size = metadata.get("size_bytes")
+        if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= MAX_TREE_BYTES:
+            size = None
         snapshots.append(
             {
                 "id": entry.name,
                 "commit": display_text(metadata.get("commit"), 40),
                 "created_at": display_text(metadata.get("created_at"), 40),
                 "repository": display_text(metadata.get("repository"), 180),
+                "size_bytes": size,
+                "kind": metadata.get("kind") if metadata.get("kind") == "safety" else "manual",
             }
         )
-        if len(snapshots) >= MAX_SNAPSHOTS:
+        if len(snapshots) >= MAX_SNAPSHOTS + 1:
             break
     return snapshots
 
@@ -356,6 +377,7 @@ def inventory() -> dict[str, Any]:
             "check_supported": False,
             "commit": "unknown",
             "commit_date": "unknown",
+            "checkout_status": "unknown",
         }
         try:
             plugin_dir = plugin_directory(plugins_root, plugin_id)
@@ -377,6 +399,7 @@ def inventory() -> dict[str, Any]:
                 "check_supported": git["check_supported"],
                 "commit": git["commit"],
                 "commit_date": git["commit_date"],
+                "checkout_status": git["checkout_status"],
                 "last_update": "unknown",
                 "last_check": display_text(check_data.get("checked_at"), 40),
                 "upstream_commit": display_text(check_data.get("upstream_commit"), 40),
@@ -564,7 +587,8 @@ def safe_snapshot_metadata(state_root: Path, plugin_id: str, snapshot_id: str) -
     if not SNAPSHOT_RE.fullmatch(snapshot_id):
         raise ManagerError("invalid_snapshot_id")
     folder = state_root / "snapshots" / plugin_id / snapshot_id
-    if folder.is_symlink() or not folder.is_dir():
+    if (state_root.is_symlink() or (state_root / "snapshots").is_symlink()
+            or folder.parent.is_symlink() or folder.is_symlink() or not folder.is_dir()):
         raise ManagerError("snapshot_unavailable")
     payload = folder / "payload"
     metadata_file = folder / "snapshot.json"
@@ -579,11 +603,37 @@ def safe_snapshot_metadata(state_root: Path, plugin_id: str, snapshot_id: str) -
     return payload, metadata
 
 
+@contextlib.contextmanager
+def plugin_lock(state_root: Path, plugin_id: str) -> Iterator[None]:
+    if state_root.is_symlink() or (state_root / "locks").is_symlink():
+        raise ManagerError("snapshot_path_invalid")
+    lock_dir = state_root / "locks"
+    lock_path = lock_dir / (plugin_id + ".lock")
+    try:
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(state_root, 0o700)
+        os.chmod(lock_dir, 0o700)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        raise ManagerError("snapshot_path_invalid") from error
+    with os.fdopen(fd, "r+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ManagerError("operation_in_progress") from error
+        yield
+
+
 def save_snapshot(plugin_id: str, plugins_root: Path | None = None, state_root: Path | None = None) -> dict[str, Any]:
     plugin_id = valid_plugin_id(plugin_id)
     default_plugins, default_state = user_paths()
     plugins_root = plugins_root or default_plugins
     state_root = state_root or default_state
+    with plugin_lock(state_root, plugin_id):
+        return _save_snapshot(plugin_id, plugins_root, state_root)
+
+
+def _save_snapshot(plugin_id: str, plugins_root: Path, state_root: Path, *, safety: bool = False) -> dict[str, Any]:
     plugin_dir = plugin_directory(plugins_root, plugin_id)
     tree_bytes, _ = validate_tree(plugin_dir)
     git_is_safe_for_snapshot(plugin_dir)
@@ -598,7 +648,8 @@ def save_snapshot(plugin_id: str, plugins_root: Path | None = None, state_root: 
         raise ManagerError("snapshot_path_invalid")
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(parent, 0o700)
-    if len(list_snapshots(state_root, plugin_id)) >= MAX_SNAPSHOTS:
+    limit = MAX_SNAPSHOTS + (1 if safety else 0)
+    if len(list_snapshots(state_root, plugin_id)) >= limit:
         raise ManagerError("snapshot_limit_reached")
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     snapshot_id = f"{timestamp}-{commit[:12]}"
@@ -609,22 +660,47 @@ def save_snapshot(plugin_id: str, plugins_root: Path | None = None, state_root: 
     destination = parent / snapshot_id
     temporary = parent / f".tmp-{snapshot_id}"
     try:
-        shutil.copytree(plugin_dir, temporary / "payload", symlinks=False)
+        shutil.copytree(plugin_dir, temporary / "payload", symlinks=True)
+        validate_tree(temporary / "payload")
+        git_is_safe_for_snapshot(plugin_dir)
+        if parse_revision(git_output(plugin_dir, ["rev-parse", "--verify", "HEAD"])) != commit:
+            raise ManagerError("plugin_changed_during_snapshot")
         metadata = {
             "plugin_id": plugin_id,
             "commit": commit,
             "repository": git["repository"],
             "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "size_bytes": tree_bytes,
+            "kind": "safety" if safety else "manual",
         }
         (temporary / "snapshot.json").write_text(json.dumps(metadata), encoding="utf-8")
         os.chmod(temporary / "snapshot.json", 0o600)
         os.replace(temporary, destination)
-    except OSError as error:
+    except (OSError, ManagerError) as error:
         if temporary.exists():
-            shutil.rmtree(temporary)
+            try:
+                shutil.rmtree(temporary)
+            except OSError as cleanup_error:
+                raise ManagerError("snapshot_cleanup_failed") from cleanup_error
+        if isinstance(error, ManagerError):
+            raise
         raise ManagerError("snapshot_write_failed") from error
     return {"id": snapshot_id, "commit": commit, "created_at": metadata["created_at"]}
+
+
+def exchange_directories(first: Path, second: Path) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        renameat2 = libc.renameat2
+    except AttributeError as error:
+        raise ManagerError("atomic_restore_unsupported") from error
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    if renameat2(-100, os.fsencode(first), -100, os.fsencode(second), 2) != 0:
+        code = ctypes.get_errno()
+        if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EXDEV):
+            raise ManagerError("atomic_restore_unsupported")
+        raise ManagerError("restore_failed")
 
 
 def restore_snapshot(
@@ -637,6 +713,11 @@ def restore_snapshot(
     default_plugins, default_state = user_paths()
     plugins_root = plugins_root or default_plugins
     state_root = state_root or default_state
+    with plugin_lock(state_root, plugin_id):
+        return _restore_snapshot(plugin_id, snapshot_id, plugins_root, state_root)
+
+
+def _restore_snapshot(plugin_id: str, snapshot_id: str, plugins_root: Path, state_root: Path) -> dict[str, Any]:
     plugin_dir = plugin_directory(plugins_root, plugin_id)
     payload, metadata = safe_snapshot_metadata(state_root, plugin_id, snapshot_id)
     validate_tree(plugin_dir)
@@ -644,37 +725,72 @@ def restore_snapshot(
     current_commit = parse_revision(git_output(plugin_dir, ["rev-parse", "--verify", "HEAD"]))
     if not current_commit:
         raise ManagerError("revision_unavailable")
-    save_snapshot(plugin_id, plugins_root, state_root)
     validate_tree(payload)
     manifest = read_manifest(payload, plugin_id)
     if not manifest:
         raise ManagerError("snapshot_manifest_invalid")
     stage = plugins_root / f".restore-{plugin_id}-{os.getpid()}"
-    old = plugins_root / f".previous-{plugin_id}-{os.getpid()}"
-    if stage.exists() or old.exists():
+    if stage.exists() or stage.is_symlink():
         raise ManagerError("restore_in_progress")
     try:
-        shutil.copytree(payload, stage, symlinks=False)
-        os.replace(plugin_dir, old)
+        shutil.copytree(payload, stage, symlinks=True)
+        validate_tree(stage)
         try:
-            os.replace(stage, plugin_dir)
-        except OSError:
-            os.replace(old, plugin_dir)
+            run_command(["omarchy", "plugin", "validate", str(stage)], timeout=15.0)
+        except ManagerError as error:
+            if str(error) == "command_failed":
+                raise ManagerError("snapshot_manifest_invalid") from error
             raise
         try:
-            shutil.rmtree(old)
-        except OSError:
-            os.replace(plugin_dir, stage)
-            os.replace(old, plugin_dir)
-            shutil.rmtree(stage)
-            raise
-    except OSError as error:
+            git_is_safe_for_snapshot(stage)
+            saved_commit = parse_revision(metadata.get("commit"))
+            staged_commit = parse_revision(git_output(stage, ["rev-parse", "--verify", "HEAD"]))
+        except ManagerError as error:
+            raise ManagerError("snapshot_invalid_git") from error
+        if not saved_commit or staged_commit != saved_commit:
+            raise ManagerError("snapshot_invalid_git")
+        _save_snapshot(plugin_id, plugins_root, state_root, safety=True)
+        git_is_safe_for_snapshot(plugin_dir)
+        if parse_revision(git_output(plugin_dir, ["rev-parse", "--verify", "HEAD"])) != current_commit:
+            raise ManagerError("plugin_changed_during_restore")
+        exchange_directories(plugin_dir, stage)
+    except (OSError, ManagerError) as error:
         if stage.exists():
-            shutil.rmtree(stage)
-        if old.exists() and not plugin_dir.exists():
-            os.replace(old, plugin_dir)
+            try:
+                shutil.rmtree(stage)
+            except OSError as cleanup_error:
+                raise ManagerError("restore_stage_cleanup_failed") from cleanup_error
+        if isinstance(error, ManagerError):
+            raise
         raise ManagerError("restore_failed") from error
-    return {"id": snapshot_id, "commit": display_text(metadata.get("commit"), 40)}
+    try:
+        shutil.rmtree(stage)
+    except OSError:
+        return {"id": snapshot_id, "commit": display_text(metadata.get("commit"), 40), "cleanup_pending": True}
+    return {"id": snapshot_id, "commit": display_text(metadata.get("commit"), 40), "cleanup_pending": False}
+
+
+def delete_snapshot(plugin_id: str, snapshot_id: str, state_root: Path | None = None) -> dict[str, Any]:
+    plugin_id = valid_plugin_id(plugin_id)
+    if not SNAPSHOT_RE.fullmatch(snapshot_id):
+        raise ManagerError("invalid_snapshot_id")
+    _, default_state = user_paths()
+    state_root = state_root or default_state
+    with plugin_lock(state_root, plugin_id):
+        payload, _ = safe_snapshot_metadata(state_root, plugin_id, snapshot_id)
+        folder = payload.parent
+        pending = folder.parent / (".delete-" + snapshot_id)
+        if pending.exists() or pending.is_symlink():
+            raise ManagerError("delete_in_progress")
+        try:
+            os.rename(folder, pending)
+        except OSError as error:
+            raise ManagerError("snapshot_delete_failed") from error
+        try:
+            shutil.rmtree(pending)
+        except OSError as error:
+            raise ManagerError("snapshot_delete_incomplete") from error
+    return {"id": snapshot_id}
 
 
 def dispatch(arguments: argparse.Namespace) -> dict[str, Any]:
@@ -686,6 +802,8 @@ def dispatch(arguments: argparse.Namespace) -> dict[str, Any]:
         return save_snapshot(arguments.plugin_id)
     if arguments.action == "restore":
         return restore_snapshot(arguments.plugin_id, arguments.snapshot_id)
+    if arguments.action == "delete":
+        return delete_snapshot(arguments.plugin_id, arguments.snapshot_id)
     raise ManagerError("unsupported_action")
 
 
@@ -696,13 +814,17 @@ def main(argv: list[str] | None = None) -> int:
     for action in ("check", "snapshot"):
         subparser = subparsers.add_parser(action)
         subparser.add_argument("plugin_id")
-    restore = subparsers.add_parser("restore")
-    restore.add_argument("plugin_id")
-    restore.add_argument("snapshot_id")
+    for action in ("restore", "delete"):
+        subparser = subparsers.add_parser(action)
+        subparser.add_argument("plugin_id")
+        subparser.add_argument("snapshot_id")
     try:
         result = dispatch(parser.parse_args(argv))
     except ManagerError as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
+        return 2
+    except OSError:
+        print(json.dumps({"error": "filesystem_error"}), file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
     return 0
