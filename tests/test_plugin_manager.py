@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -135,6 +136,30 @@ class PluginManagerTests(unittest.TestCase):
             self.assertEqual(restored["commit"], saved_revision)
             self.assertEqual(current_revision, saved_revision)
             self.assertEqual((plugin / "source.txt").read_text(encoding="utf-8"), "revision one")
+
+    def test_child_output_limit_is_enforced_while_reading(self):
+        script = "import sys; sys.stdout.buffer.write(b'x' * 1024 * 1024); sys.stdout.buffer.flush()"
+        with mock.patch.object(plugin_manager, "MAX_STATE_BYTES", 64):
+            with self.assertRaisesRegex(plugin_manager.ManagerError, "command_output_too_large"):
+                plugin_manager.run_command([sys.executable, "-c", script], timeout=5.0)
+
+    def test_restore_staging_directory_is_private_before_copying_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plugins, state, plugin = self.make_checkout(Path(temporary))
+            snapshot = plugin_manager.save_snapshot("example.plugin", plugins, state)
+            self.commit_file(plugin, "new")
+            plugins.chmod(0o777)
+            real_copy_directory = plugin_manager.copy_directory
+            restore_stage_modes = []
+
+            def checking_copy_directory(source, destination):
+                if Path(destination).name.startswith(".restore-"):
+                    restore_stage_modes.append(os.stat(destination).st_mode & 0o777)
+                return real_copy_directory(source, destination)
+
+            with mock.patch.object(plugin_manager, "copy_directory", side_effect=checking_copy_directory):
+                plugin_manager.restore_snapshot("example.plugin", snapshot["id"], plugins, state)
+            self.assertEqual(restore_stage_modes, [0o700])
 
     def test_restore_keeps_replacement_if_old_tree_cleanup_fails(self):
         with tempfile.TemporaryDirectory() as temporary:

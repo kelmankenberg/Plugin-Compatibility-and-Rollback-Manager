@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import re
+import selectors
 import shutil
 import stat
 import subprocess
@@ -39,7 +40,7 @@ MAX_TREE_ENTRIES = 5000
 MAX_TEXT = 240
 MAX_SNAPSHOTS = 20
 API_ROOT = "https://api.github.com"
-USER_AGENT = "Omarchy-Plugin-Compatibility-Manager/0.2.0"
+USER_AGENT = "Omarchy-Plugin-Compatibility-Manager/0.2.1"
 
 
 class ManagerError(Exception):
@@ -192,24 +193,84 @@ def command_environment() -> dict[str, str]:
 
 def run_command(arguments: list[str], timeout: float = 6.0) -> bytes:
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             arguments,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=timeout,
-            check=False,
             env=command_environment(),
         )
-    except subprocess.TimeoutExpired as error:
-        raise ManagerError("command_timeout") from error
     except OSError as error:
         raise ManagerError("command_unavailable") from error
-    if len(completed.stdout) > MAX_STATE_BYTES or len(completed.stderr) > 16 * 1024:
-        raise ManagerError("command_output_too_large")
-    if completed.returncode != 0:
+
+    stdout_chunks = bytearray()
+    stderr_chunks = bytearray()
+    deadline = time.monotonic() + timeout
+
+    def stop_process() -> None:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def close_streams() -> None:
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
+
+    try:
+        with selectors.DefaultSelector() as selector:
+            if process.stdout is not None:
+                selector.register(process.stdout, selectors.EVENT_READ, ("stdout", stdout_chunks, MAX_STATE_BYTES))
+            if process.stderr is not None:
+                selector.register(process.stderr, selectors.EVENT_READ, ("stderr", stderr_chunks, 16 * 1024))
+
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    stop_process()
+                    raise ManagerError("command_timeout")
+                events = selector.select(remaining)
+                if not events:
+                    stop_process()
+                    raise ManagerError("command_timeout")
+                for key, _ in events:
+                    stream = key.fileobj
+                    _name, chunks, limit = key.data
+                    chunk = os.read(stream.fileno(), 65536)
+                    if not chunk:
+                        selector.unregister(stream)
+                        stream.close()
+                        continue
+                    if len(chunks) + len(chunk) > limit:
+                        stop_process()
+                        raise ManagerError("command_output_too_large")
+                    chunks.extend(chunk)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            stop_process()
+            raise ManagerError("command_timeout")
+        try:
+            returncode = process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as error:
+            stop_process()
+            raise ManagerError("command_timeout") from error
+    except OSError as error:
+        stop_process()
+        raise ManagerError("command_failed") from error
+    finally:
+        close_streams()
+
+    if returncode != 0:
         raise ManagerError("command_failed")
-    return completed.stdout
+    return bytes(stdout_chunks)
 
 
 def git_output(plugin_dir: Path, arguments: list[str], timeout: float = 5.0) -> str:
@@ -559,6 +620,21 @@ def git_is_safe_for_snapshot(plugin_dir: Path) -> None:
         raise ManagerError("plugin_has_local_changes")
 
 
+def copy_directory(source: Path, destination: Path) -> None:
+    """Copy a validated directory without changing destination directory mode."""
+    for item in source.iterdir():
+        target = destination / item.name
+        info = item.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            os.mkdir(target, 0o700)
+            copy_directory(item, target)
+            os.chmod(target, stat.S_IMODE(info.st_mode))
+        elif stat.S_ISREG(info.st_mode):
+            shutil.copy2(item, target, follow_symlinks=False)
+        else:
+            raise ManagerError("plugin_special_files_unsupported")
+
+
 def validate_tree(path: Path) -> tuple[int, int]:
     total_bytes = 0
     entries = 0
@@ -733,7 +809,9 @@ def _restore_snapshot(plugin_id: str, snapshot_id: str, plugins_root: Path, stat
     if stage.exists() or stage.is_symlink():
         raise ManagerError("restore_in_progress")
     try:
-        shutil.copytree(payload, stage, symlinks=True)
+        os.mkdir(stage, 0o700)
+        os.chmod(stage, 0o700)
+        copy_directory(payload, stage)
         validate_tree(stage)
         try:
             run_command(["omarchy", "plugin", "validate", str(stage)], timeout=15.0)

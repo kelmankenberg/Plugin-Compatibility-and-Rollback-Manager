@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- Bound child-process output during reads, kill over-limit processes, and reject
+  oversized output instead of buffering it without a limit.
+- Create restore staging directories with private permissions before copying
+  snapshots and preserve restricted permissions on the staging directory.
+
 ## 0.2.0
 
 - Harden rollback with atomic directory exchange, host validation and a
